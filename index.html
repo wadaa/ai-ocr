@@ -1,0 +1,1241 @@
+﻿<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NextGen AI-OCR Tool</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- PDF.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <style>
+        body { font-family: 'Inter', 'Noto Sans JP', sans-serif; background-color: #f3f4f6; margin: 0; overflow: hidden; }
+        .canvas-container { position: relative; display: inline-block; user-select: none; margin-bottom: 24px; box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1); }
+        .region-box { position: absolute; border: 2px solid #3b82f6; background-color: rgba(59, 130, 246, 0.2); cursor: move; }
+        .region-box.selected { border-color: #ef4444; background-color: rgba(239, 68, 68, 0.2); z-index: 10; }
+        /* 表領域のスタイル */
+        .table-region-box { position: absolute; border: 3px dashed #8b5cf6; background-color: rgba(139, 92, 246, 0.1); cursor: move; z-index: 8; }
+        .table-region-box.selected { border-style: solid; border-color: #ef4444; background-color: rgba(239, 68, 68, 0.15); z-index: 10; }
+
+        .resize-handle { position: absolute; width: 10px; height: 10px; background-color: #fff; border: 2px solid; right: -6px; bottom: -6px; cursor: se-resize; }
+        .region-box .resize-handle { border-color: #3b82f6; }
+        .region-box.selected .resize-handle { border-color: #ef4444; }
+        .table-region-box .resize-handle { border-color: #8b5cf6; }
+        .table-region-box.selected .resize-handle { border-color: #ef4444; }
+
+        .region-label { position: absolute; top: -24px; left: -2px; background: #3b82f6; color: white; padding: 2px 6px; font-size: 12px; border-radius: 4px; white-space: nowrap; }
+        .selected .region-label { background: #ef4444; }
+        .table-region-box .region-label { background: #8b5cf6; }
+        .table-region-box.selected .region-label { background: #ef4444; }
+        
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f1f1; }
+        ::-webkit-scrollbar-thumb { background: #c1c1c1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #a8a8a8; }
+        
+        /* Table Grid */
+        .data-table th { background: #f8fafc; position: sticky; top: 0; z-index: 10; font-size: 12px; color: #475569; padding: 8px; border-bottom: 2px solid #e2e8f0; border-right: 1px solid #e2e8f0; }
+        .data-table td { padding: 0; border-bottom: 1px solid #e2e8f0; border-right: 1px solid #e2e8f0; background: white; }
+        .data-table input, .data-table textarea { width: 100%; height: 100%; border: none; padding: 8px; outline: none; font-size: 13px; background: transparent; }
+        .data-table input:focus, .data-table textarea:focus { background: #f0fdf4; box-shadow: inset 0 0 0 2px #22c55e; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+        const { useState, useEffect, useRef, useCallback } = React;
+        const GEMINI_API_KEY_STORAGE_KEY = 'ai_ocr_gemini_api_key';
+
+        // --- API Helper ---
+        const callGeminiAPI = async (apiKey, prompt, imageBase64s, schema, maxRetries = 5) => {
+            if (!apiKey) {
+                const missingKeyError = new Error("Gemini API key is not configured.");
+                missingKeyError.code = 'missing_api_key';
+                throw missingKeyError;
+            }
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+            const delays = [1000, 2000, 4000, 8000, 16000];
+            
+            const images = Array.isArray(imageBase64s) ? imageBase64s : [imageBase64s];
+            const imageParts = images.map(img => ({ inlineData: { mimeType: "image/png", data: img.split(',')[1] } }));
+            
+            const payload = {
+                contents: [
+                    {
+                        role: "user",
+                        parts: [
+                            { text: prompt },
+                            ...imageParts
+                        ]
+                    }
+                ],
+                generationConfig: {
+                    temperature: 0.1,
+                    responseMimeType: "application/json",
+                    responseSchema: schema
+                }
+            };
+
+            for (let i = 0; i <= maxRetries; i++) {
+                try {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    if (!response.ok) {
+                        const apiError = new Error(`API Error: ${response.status}`);
+                        apiError.code = response.status === 401 || response.status === 403 ? 'auth_error' : 'api_error';
+                        apiError.status = response.status;
+                        throw apiError;
+                    }
+                    
+                    const data = await response.json();
+                    if (!data.candidates || data.candidates.length === 0) {
+                        const noCandidateError = new Error("No candidates returned.");
+                        noCandidateError.code = 'empty_response';
+                        throw noCandidateError;
+                    }
+                    
+                    const text = data.candidates[0].content.parts[0].text;
+                    return JSON.parse(text);
+                } catch (error) {
+                    if (!error.code && (error instanceof TypeError || /Failed to fetch/i.test(error.message || ''))) {
+                        error.code = 'network_error';
+                    }
+                    if (i === maxRetries) throw error;
+                    await new Promise(res => setTimeout(res, delays[i]));
+                }
+            }
+        };
+
+        const Icon = ({ name, className }) => {
+            const ref = useRef(null);
+            useEffect(() => {
+                if (ref.current) {
+                    ref.current.innerHTML = `<i data-lucide="${name}" class="${className || ''}"></i>`;
+                    lucide.createIcons({ root: ref.current });
+                }
+            }, [name, className]);
+            return <span ref={ref} className="contents"></span>;
+        };
+
+        const Modal = ({ isOpen, title, message, onClose }) => {
+            if (!isOpen) return null;
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                    <div className="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl">
+                        <h3 className="text-lg font-bold mb-2 text-gray-800">{title}</h3>
+                        <p className="text-gray-600 mb-6 whitespace-pre-wrap">{message}</p>
+                        <div className="flex justify-end">
+                            <button onClick={onClose} className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 transition">
+                                OK
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            // Document State
+            const [pdfFile, setPdfFile] = useState(null);
+            const [pdfDoc, setPdfDoc] = useState(null);
+            const [numPages, setNumPages] = useState(0);
+            
+            // Format Configuration
+            const [documentType, setDocumentType] = useState('form'); // 'form' | 'table'
+            const [pagesPerSet, setPagesPerSet] = useState(1);
+            const [currentSet, setCurrentSet] = useState(1);
+            const [setImages, setSetImages] = useState([]); 
+            
+            // Extraction State
+            // [表形式帳票の抽出設定]
+            const [regions, setRegions] = useState([]); 
+            const [selectedRegionId, setSelectedRegionId] = useState(null);
+            // [表形式帳票の抽出設定]
+            const [tableRegion, setTableRegion] = useState(null); // { x, y, w, h, pageOffset }
+            const [tableColumns, setTableColumns] = useState([]); // [{ id, name, type }]
+            
+            // Results & UI
+            const [focusedRegionName, setFocusedRegionName] = useState(null);
+            const [ocrResults, setOcrResults] = useState(null); 
+            const [isLoading, setIsLoading] = useState(false);
+            const [loadingText, setLoadingText] = useState("");
+            const [modal, setModal] = useState({ isOpen: false, title: "", message: "" });
+            const [saveModalOpen, setSaveModalOpen] = useState(false);
+            const [apiSettingsModalOpen, setApiSettingsModalOpen] = useState(false);
+            const [templateNameInput, setTemplateNameInput] = useState("");
+            const [logs, setLogs] = useState([]); 
+            const [showLabels, setShowLabels] = useState(true);
+            const [geminiApiKey, setGeminiApiKey] = useState("");
+            const [isApiKeySaved, setIsApiKeySaved] = useState(false);
+            
+            const containerRefs = useRef([]); 
+            const templateInputRef = useRef(null);
+            const [interaction, setInteraction] = useState({ type: 'idle', target: null, id: null, pageOffset: 0, startX: 0, startY: 0, initialRect: null });
+
+            const showMessage = (title, message) => setModal({ isOpen: true, title, message });
+
+            const addLog = useCallback((msg, type = 'info') => {
+                setLogs(prev => [...prev, { time: new Date().toLocaleTimeString('ja-JP', { hour12: false }), msg, type }]);
+            }, []);
+
+            useEffect(() => {
+                try {
+                    const savedApiKey = window.localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY);
+                    if (savedApiKey) {
+                        setGeminiApiKey(savedApiKey);
+                        setIsApiKeySaved(true);
+                    }
+                } catch (error) {
+                    console.error(error);
+                }
+            }, []);
+
+            const getGeminiErrorMessage = useCallback((error) => {
+                if (error?.code === 'auth_error') {
+                    return "Gemini APIの認証に失敗しました。APIキーまたは権限設定を確認してください。";
+                }
+                if (error?.code === 'network_error') {
+                    return "Gemini APIへの接続に失敗しました。ネットワーク状態を確認してください。";
+                }
+                if (error?.code === 'missing_api_key') {
+                    return "Gemini APIキーが未設定です。API設定から保存してください。";
+                }
+                return "Gemini APIの呼び出しに失敗しました。設定と通信状態を確認してください。";
+            }, []);
+
+            const ensureGeminiApiKey = useCallback(() => {
+                const normalizedApiKey = geminiApiKey.trim();
+                if (normalizedApiKey) return normalizedApiKey;
+                showMessage("API設定", "Gemini APIキーが未設定です。API設定から保存してください。");
+                return null;
+            }, [geminiApiKey]);
+
+            const handleSaveApiKey = () => {
+                const normalizedApiKey = geminiApiKey.trim();
+                if (!normalizedApiKey) {
+                    showMessage("API設定", "Gemini APIキーを入力してください。");
+                    return;
+                }
+                try {
+                    window.localStorage.setItem(GEMINI_API_KEY_STORAGE_KEY, normalizedApiKey);
+                    setGeminiApiKey(normalizedApiKey);
+                    setIsApiKeySaved(true);
+                    addLog("Gemini APIキーを保存しました。", "success");
+                    setApiSettingsModalOpen(false);
+                    showMessage("API設定", "Gemini APIキーを保存しました。");
+                } catch (error) {
+                    console.error(error);
+                    addLog("Gemini APIキーの保存に失敗しました。", "error");
+                    showMessage("API設定", "APIキーの保存に失敗しました。ブラウザ設定を確認してください。");
+                }
+            };
+
+            const handleClearApiKey = () => {
+                try {
+                    window.localStorage.removeItem(GEMINI_API_KEY_STORAGE_KEY);
+                    setGeminiApiKey("");
+                    setIsApiKeySaved(false);
+                    addLog("Gemini APIキーを削除しました。", "info");
+                    showMessage("API設定", "Gemini APIキーを削除しました。");
+                } catch (error) {
+                    console.error(error);
+                    addLog("Gemini APIキーの削除に失敗しました。", "error");
+                    showMessage("API設定", "APIキーの削除に失敗しました。ブラウザ設定を確認してください。");
+                }
+            };
+
+            const renderPageToBase64 = async (pdf, pageNum) => {
+                const page = await pdf.getPage(pageNum);
+                const scale = 2.0;
+                const viewport = page.getViewport({ scale });
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                canvas.width = viewport.width;
+                canvas.height = viewport.height;
+                await page.render({ canvasContext: ctx, viewport }).promise;
+                return canvas.toDataURL('image/png');
+            };
+
+            const loadSetImages = async (pdf, setIdx, perSet) => {
+                setIsLoading(true);
+                setLoadingText("ページ画像を読み込み中...");
+                try {
+                    const imgs = [];
+                    const startPage = (setIdx - 1) * perSet + 1;
+                    for (let i = 0; i < perSet; i++) {
+                        const pageNum = startPage + i;
+                        if (pageNum <= pdf.numPages) imgs.push(await renderPageToBase64(pdf, pageNum));
+                    }
+                    setSetImages(imgs);
+                    setCurrentSet(setIdx);
+                } catch (error) {
+                    console.error(error);
+                    showMessage("エラー", "ページ画像の読み込みに失敗しました。");
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            const handleDocumentTypeChange = (type) => {
+                setDocumentType(type);
+                if (type === 'table') {
+                    setPagesPerSet(1);
+                }
+                setOcrResults(null);
+            };
+
+            const handlePagesPerSetHelp = () => {
+                showMessage(
+                    "1セットの説明",
+                    "1件の帳票を何ページ単位で処理するかを指定します。\n\n例:\n1 = 1ページで1件\n2 = 2ページで1件\n3 = 3ページで1件"
+                );
+            };
+
+            const handleFileUpload = async (e) => {
+                const file = e.target.files[0];
+                if (!file || file.type !== 'application/pdf') {
+                    showMessage("エラー", "PDFファイルを選択してください。");
+                    return;
+                }
+
+                setIsLoading(true);
+                setLoadingText("PDFを読み込み中...");
+                setPdfFile(file);
+                setRegions([]);
+                setTableRegion(null);
+                setTableColumns([]);
+                setOcrResults(null);
+                setPagesPerSet(1);
+                setCurrentSet(1);
+                setLogs([]);
+                addLog(`PDFファイル「${file.name}」の読み込みを開始しました。`);
+
+                try {
+                    const fileReader = new FileReader();
+                    fileReader.onload = async function() {
+                        const typedarray = new Uint8Array(this.result);
+                        const pdf = await pdfjsLib.getDocument(typedarray).promise;
+                        setPdfDoc(pdf);
+                        setNumPages(pdf.numPages);
+                        addLog(`PDFを読み込みました。全 ${pdf.numPages} ページです。`, "success");
+
+                        let detectedPagesPerSet = 1;
+                        let detectedType = 'form';
+
+                        if (pdf.numPages > 0) {
+                            addLog("AIで帳票タイプを推定しています...", "info");
+                            setLoadingText("AIで帳票タイプを判定中...");
+                            try {
+                                const activeApiKey = ensureGeminiApiKey();
+                                if (activeApiKey) {
+                                    const testPagesCount = Math.min(3, pdf.numPages);
+                                    const testImages = [];
+                                    for (let i = 1; i <= testPagesCount; i++) {
+                                        const page = await pdf.getPage(i);
+                                        const viewport = page.getViewport({ scale: 0.5 });
+                                        const canvas = document.createElement('canvas');
+                                        canvas.width = viewport.width;
+                                        canvas.height = viewport.height;
+                                        await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                                        testImages.push(canvas.toDataURL('image/png'));
+                                    }
+
+                                    const prompt = `提供された複数の画像は、ある帳票PDFの先頭から順番のページです。
+この文書が、ページ全体で1つのデータを構成する「帳票形式（form）」か、1ページ内に複数行の明細データが並ぶ「表形式（table）」かを判定してください。
+あわせて、帳票形式の場合は「1セットが何ページで構成されているか」も推測してください。
+
+判定の観点:
+- 1ページごとに独立した明細行や一覧表が並ぶ場合は table
+- 複数ページで1件の申請書・報告書・記録票などを構成している場合は form
+- 基本情報ページと明細ページの組み合わせのように、ページをまたいで1件を構成しているなら form
+
+例:
+- 基本情報と明細で2ページなら pages_per_set は 2
+- すべてのページが独立した一覧表なら pages_per_set は 1
+
+結果は JSON のみで返してください。`;
+                                    const schema = {
+                                        type: "OBJECT",
+                                        properties: {
+                                            document_type: { type: "STRING", description: "判定された形式。'form' または 'table'" },
+                                            pages_per_set: { type: "INTEGER", description: "帳票形式時の1セットのページ数。表形式の場合は1とする。" },
+                                            reason: { type: "STRING", description: "判定理由" }
+                                        },
+                                        required: ["document_type", "pages_per_set"]
+                                    };
+
+                                    const data = await callGeminiAPI(activeApiKey, prompt, testImages, schema);
+                                    if (data.document_type === 'table') {
+                                        detectedType = 'table';
+                                        detectedPagesPerSet = 1;
+                                        addLog(`帳票タイプを表形式と判定しました。理由: ${data.reason || 'なし'}`, "success");
+                                    } else {
+                                        detectedType = 'form';
+                                        detectedPagesPerSet = Math.max(1, Math.min(data.pages_per_set || 1, pdf.numPages));
+                                        addLog(`帳票タイプをフォーム形式と判定しました。1セット ${detectedPagesPerSet} ページです。`, "success");
+                                    }
+                                } else {
+                                    addLog("APIキー未設定のため、帳票タイプ判定はスキップしました。", "warning");
+                                }
+                            } catch (err) {
+                                console.error(err);
+                                addLog("帳票タイプ判定に失敗したため、フォーム形式・1ページとして表示します。", "warning");
+                            }
+                        }
+
+                        setDocumentType(detectedType);
+                        setPagesPerSet(detectedPagesPerSet);
+                        await loadSetImages(pdf, 1, detectedPagesPerSet);
+                        addLog("初期表示を更新しました。", "success");
+                    };
+                    fileReader.readAsArrayBuffer(file);
+                } catch (error) {
+                    console.error(error);
+                    addLog("PDFの読み込みに失敗しました。", "error");
+                    showMessage("エラー", "PDFの読み込みに失敗しました。");
+                    setIsLoading(false);
+                }
+            };
+
+            // --- Template Handling ---
+            const handleSaveTemplateClick = () => {
+                if (documentType === 'form' && regions.length === 0) {
+                    showMessage("確認", "保存する抽出領域がありません。");
+                    return;
+                }
+                if (documentType === 'table' && (!tableRegion || tableColumns.length === 0)) {
+                    showMessage("確認", "保存する表領域または列設定がありません。");
+                    return;
+                }
+                
+                const now = new Date();
+                const dStr = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+                setTemplateNameInput(`template_${documentType}_${dStr}`);
+                setSaveModalOpen(true);
+            };
+
+            const executeSaveTemplate = () => {
+                const fileName = templateNameInput.trim() || `template_${Date.now()}`;
+                const templateData = {
+                    version: "2.0",
+                    name: fileName,
+                    documentType,
+                    pagesPerSet,
+                    regions: documentType === 'form' ? regions : [],
+                    tableRegion: documentType === 'table' ? tableRegion : null,
+                    tableColumns: documentType === 'table' ? tableColumns : []
+                };
+                
+                const blob = new Blob([JSON.stringify(templateData, null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = `${fileName}.json`;
+                
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                URL.revokeObjectURL(url);
+                addLog(`テンプレート「${fileName}」を保存しました。`, "success");
+                setSaveModalOpen(false);
+            };
+
+            const handleLoadTemplate = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                const reader = new FileReader();
+                reader.onload = async (event) => {
+                    try {
+                        const data = JSON.parse(event.target.result);
+                        const type = data.documentType || 'form'; // 莠呈鋤諤ｧ諡・ｿ・
+                        setDocumentType(type);
+                        
+                        if (type === 'form') {
+                            const loadedRegions = (data.regions || []).map(r => ({ ...r, id: `region_${Math.random()}` }));
+                            setRegions(loadedRegions);
+                            addLog(`フォームテンプレート「${data.name || file.name}」を読み込みました。`, "success");
+                        } else if (type === 'table') {
+                            setTableRegion(data.tableRegion || null);
+                            const loadedCols = (data.tableColumns || []).map(c => ({ ...c, id: `col_${Math.random()}` }));
+                            setTableColumns(loadedCols);
+                            addLog(`表テンプレート「${data.name || file.name}」を読み込みました。`, "success");
+                        }
+                        
+                        const pps = data.pagesPerSet || 1;
+                        if (pps !== pagesPerSet) {
+                            setPagesPerSet(pps);
+                            if (pdfDoc) await loadSetImages(pdfDoc, currentSet, pps);
+                        }
+                        showMessage("成功", "テンプレートを読み込みました。");
+                    } catch (err) {
+                        addLog("テンプレートの読み込みに失敗しました。", "error");
+                        showMessage("エラー", "無効なテンプレートファイルです。");
+                    }
+                    e.target.value = null; 
+                };
+                reader.readAsText(file);
+            };
+
+            // --- AI Auto Detect ---
+            const handleAutoDetectFormRegions = async () => {
+                const activeApiKey = ensureGeminiApiKey();
+                if (!activeApiKey || setImages.length === 0) return;
+                setIsLoading(true);
+                setLoadingText("AIで抽出領域を検出中...");
+                addLog("AIで抽出領域を検出しています...", "info");
+
+                try {
+                    const newRegions = [];
+                    for (let offset = 0; offset < setImages.length; offset++) {
+                        const prompt = `あなたは高度なAI-OCRアシスタントです。提供された帳票・ドキュメント画像から、
+システムで抽出・データ化すべき「入力値が記載される領域」を自動的に特定してください。
+
+重要:
+- スキャンされたPDF由来の画像であり、傾きや歪み、印字のかすれがある可能性があります
+- 見出しや説明文ではなく、実際に値が記入される領域を対象にしてください
+- 各領域について、論理名、種類、バウンディングボックスを返してください
+
+各領域の返却内容:
+- name: 抽出項目の論理名（例: "請求日", "氏名", "金額"）
+- type: 項目の種類。'text'、'checkbox'、'circle' のいずれか
+- box: [ymin, xmin, ymax, xmax] の 0-1000 正規化座標
+
+結果は JSON 配列のみで返してください。`;
+                        const schema = {
+                            type: "ARRAY",
+                            items: {
+                                type: "OBJECT",
+                                properties: {
+                                    name: { type: "STRING" },
+                                    type: { type: "STRING" },
+                                    box: { type: "ARRAY", items: { type: "INTEGER" } }
+                                },
+                                required: ["name", "type", "box"]
+                            }
+                        };
+                        const data = await callGeminiAPI(activeApiKey, prompt, setImages[offset], schema);
+
+                        data.forEach((item, idx) => {
+                            const [ymin, xmin, ymax, xmax] = item.box;
+                            newRegions.push({
+                                id: `region_${Date.now()}_${offset}_${idx}`,
+                                name: setImages.length > 1 ? `[P${offset + 1}] ${item.name}` : item.name,
+                                type: ['text', 'checkbox', 'circle'].includes(item.type) ? item.type : 'text',
+                                x: xmin / 1000,
+                                y: ymin / 1000,
+                                w: (xmax - xmin) / 1000,
+                                h: (ymax - ymin) / 1000,
+                                pageOffset: offset
+                            });
+                        });
+                    }
+                    setRegions(newRegions);
+                    addLog(`${newRegions.length} 件の抽出領域を追加しました。`, "success");
+                } catch (error) {
+                    addLog(`抽出領域の検出に失敗しました: ${getGeminiErrorMessage(error)}`, "error");
+                    showMessage("API Error", getGeminiErrorMessage(error));
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            const handleAutoDetectTableColumns = async () => {
+                if (!tableRegion || setImages.length === 0) {
+                    showMessage("確認", "先に画像上で表領域を指定してください。");
+                    return;
+                }
+                const activeApiKey = ensureGeminiApiKey();
+                if (!activeApiKey) return;
+                setIsLoading(true);
+                setLoadingText("AIで列を検出中...");
+                addLog("AIで列を検出しています...", "info");
+
+                try {
+                    const prompt = `画像内の指定された領域にある表（テーブル）から、ヘッダー（列名）を自動的に特定してください。
+左から順番に、各列の名称と、想定されるデータの種類（'text', 'number', 'checkbox'。基本は 'text'）を
+JSON 配列で返してください。`;
+                    const schema = {
+                        type: "ARRAY", items: { type: "OBJECT", properties: { name: { type: "STRING" }, type: { type: "STRING" } }, required: ["name", "type"] }
+                    };
+                    const targetImage = setImages[tableRegion.pageOffset];
+                    const data = await callGeminiAPI(activeApiKey, prompt, targetImage, schema);
+                    
+                    const newColumns = data.map((item, idx) => ({
+                        id: `col_${Date.now()}_${idx}`,
+                        name: item.name,
+                        type: ['text', 'number', 'checkbox'].includes(item.type) ? item.type : 'text'
+                    }));
+                    setTableColumns(newColumns);
+                    addLog(`${newColumns.length} 列を追加しました。`, "success");
+                } catch (error) {
+                    addLog(`列検出に失敗しました: ${getGeminiErrorMessage(error)}`, "error");
+                    showMessage("API Error", getGeminiErrorMessage(error));
+                } finally { setIsLoading(false); }
+            };
+
+            // --- OCR Execution ---
+            const handleRunOCR = async () => {
+                if (!pdfDoc) return;
+                if (documentType === 'form' && regions.length === 0) return showMessage("確認", "抽出領域を設定してください。");
+                if (documentType === 'table' && (!tableRegion || tableColumns.length === 0)) return showMessage("確認", "表領域と列を設定してください。");
+
+                const activeApiKey = ensureGeminiApiKey();
+                if (!activeApiKey) return;
+                setIsLoading(true); setOcrResults(null);
+                const results = [];
+                let hasError = false;
+                const numSets = Math.ceil(numPages / pagesPerSet);
+                addLog(`OCRを開始しました。対象セット数: ${numSets}`, "info");
+
+                try {
+                    for (let setIdx = 0; setIdx < numSets; setIdx++) {
+                        let setHasError = false;
+                        addLog(`[セット ${setIdx + 1}/${numSets}] 処理中...`);
+
+                        if (documentType === 'form') {
+                            // --- フォーム帳票のOCR ---
+                            const setRecordData = {};
+                            const schema = { type: "ARRAY", items: { type: "OBJECT", properties: { name: { type: "STRING" }, value: { type: "STRING" }, box: { type: "ARRAY", items: { type: "INTEGER" } } }, required: ["name", "value"] } };
+
+                            for (let offset = 0; offset < pagesPerSet; offset++) {
+                                const pageNum = setIdx * pagesPerSet + offset + 1;
+                                if (pageNum > numPages) break; 
+                                const targetRegions = regions.filter(r => r.pageOffset === offset);
+                                if (targetRegions.length === 0) continue; 
+
+                                const targetData = targetRegions.map(r => ({ name: r.name, type: r.type || 'text', box: [ Math.round(r.y * 1000), Math.round(r.x * 1000), Math.round((r.y + r.h) * 1000), Math.round((r.x + r.w) * 1000) ] }));
+                                setLoadingText(`セット ${setIdx + 1} / ページ ${offset + 1} をOCR中...`);
+                                const pageImgData = await renderPageToBase64(pdfDoc, pageNum);
+                                
+                                const prompt = `あなたは高度なAI-OCRアシスタントです。提供された画像から、以下のJSONで指定された各項目のテキストや状態を抽出してください。
+
+前提:
+- 指定された box はレイアウト上のおおよその位置を示す目安です
+- ページによって多少のズレがあっても、周辺文脈を見て最も適切な対象を読んでください
+- name は項目識別用です。画像上の文字と完全一致しなくても、対応する記入欄の値を抽出してください
+
+type ごとの読み取りルール:
+1. type が "text" の場合:
+- 記載されている文字列をそのまま抽出してください
+- 改行や記号も必要に応じて保持してください
+
+2. type が "checkbox" の場合:
+- チェック（✓、✔、×、塗りつぶし等）がある場合は "TRUE"
+- 空欄の場合は "FALSE"
+
+3. type が "circle" の場合:
+- 丸囲みや選択マークで示されている選択肢の文字列を返してください
+- 例: "1. 有", "男", "あり"
+
+出力ルール:
+1. 各項目について value を返してください
+2. 実際に読み取った位置の box [ymin, xmin, ymax, xmax] も返してください
+3. 対象が見つからない、または判読できない場合は value を "不明"、box を [] にしてください
+
+対象:
+${JSON.stringify(targetData)}`;
+
+                                try {
+                                    const pageData = await callGeminiAPI(activeApiKey, prompt, pageImgData, schema);
+                                    pageData.forEach(item => setRecordData[item.name] = { value: item.value, box: item.box?.length === 4 ? item.box : null });
+                                } catch (e) {
+                                    addLog(`[セット ${setIdx + 1}] ${getGeminiErrorMessage(e)}`, "error");
+                                    setHasError = true; hasError = true;
+                                }
+                                if (setIdx < numSets - 1 || offset < pagesPerSet - 1) await new Promise(r => setTimeout(r, 3500));
+                            }
+                            regions.forEach(r => { if (!setRecordData[r.name]) setRecordData[r.name] = { value: setHasError ? 'エラー' : '不明', box: null }; });
+                            results.push({ setIndex: setIdx + 1, type: 'form', data: setRecordData });
+
+                        } else if (documentType === 'table') {
+                            const pageNum = setIdx * pagesPerSet + 1;
+                            if (pageNum > numPages) break;
+                            
+                            setLoadingText(`セット ${setIdx + 1} の表データをOCR中...`);
+                            const pageImgData = await renderPageToBase64(pdfDoc, pageNum);
+
+                            const rowProperties = {};
+                            const rowRequired = [];
+                            tableColumns.forEach(c => {
+                                rowProperties[c.name] = { type: "STRING", description: "OCR結果。列タイプに関わらず文字列で返す。値がない場合は空文字。" };
+                                rowRequired.push(c.name);
+                            });
+                            
+                            const schema = { type: "ARRAY", items: { type: "OBJECT", properties: rowProperties, required: rowRequired } };
+                            
+                            const boxInfo = [ Math.round(tableRegion.y * 1000), Math.round(tableRegion.x * 1000), Math.round((tableRegion.y + tableRegion.h) * 1000), Math.round((tableRegion.x + tableRegion.w) * 1000) ];
+                            const columnsInfo = tableColumns.map(c => ({ name: c.name, type: c.type }));
+
+                            const prompt = `画像内の以下のバウンディングボックス（0〜1000正規化座標）にある「表（テーブル）」から、データを抽出してください。
+表全体を対象として抽出し、その中のデータを上から順に「行ごと」に抽出して JSON 配列で返してください。
+
+抽出列と型:
+${JSON.stringify(columnsInfo, null, 2)}
+
+- 返却値はすべて文字列で返してください
+- text / number はセルの内容をそのまま文字列で返してください
+- checkbox の場合は "TRUE" / "FALSE" を返してください
+- セル内容が空の場合は空文字を返してください
+
+表領域の座標: ${JSON.stringify(boxInfo)}`;
+
+                            try {
+                                const tableData = await callGeminiAPI(activeApiKey, prompt, pageImgData, schema);
+                                results.push({ setIndex: setIdx + 1, type: 'table', rows: tableData });
+                                addLog(`[セット ${setIdx + 1}] ${tableData.length} 行を抽出しました。`, "success");
+                            } catch (e) {
+                                addLog(`[セット ${setIdx + 1}] ${getGeminiErrorMessage(e)}`, "error");
+                                results.push({ setIndex: setIdx + 1, type: 'table', rows: [] });
+                                hasError = true;
+                            }
+                            if (setIdx < numSets - 1) await new Promise(r => setTimeout(r, 3500));
+                        }
+                    } 
+                    
+                    if (results.length > 0) {
+                        setOcrResults(results);
+                        await loadSetImages(pdfDoc, 1, pagesPerSet);
+                        showMessage("完了", hasError ? "OCRは完了しましたが、一部でエラーが発生しました。" : "OCRが完了しました。");
+                    }
+                } catch (error) {
+                    addLog(`OCRエラー: ${getGeminiErrorMessage(error)}`, "error");
+                    showMessage("API Error", getGeminiErrorMessage(error));
+                } finally { setIsLoading(false); }
+            };
+
+            // --- Interactions (Canvas Drawing) ---
+            const getRelativeCoords = (e, pageOffset) => {
+                const container = containerRefs.current[pageOffset];
+                if (!container) return { x: 0, y: 0 };
+                const rect = container.getBoundingClientRect();
+                return { x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)), y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)) };
+            };
+
+            const onPointerDownContainer = (e, pageOffset) => {
+                if (e.target !== containerRefs.current[pageOffset] && e.target.tagName !== 'IMG') return;
+                const { x, y } = getRelativeCoords(e, pageOffset);
+                
+                if (documentType === 'form') {
+                    const id = `region_${Date.now()}`;
+                    const newRegion = { id, name: "新しい項目", type: "text", x, y, w: 0, h: 0, pageOffset };
+                    setRegions([...regions, newRegion]);
+                    setSelectedRegionId(id);
+                    setInteraction({ type: 'draw', target: 'region', id, pageOffset, startX: x, startY: y, initialRect: newRegion });
+                } else if (documentType === 'table') {
+                    // 表領域は1つだけ作成する
+                    const newTableRegion = { x, y, w: 0, h: 0, pageOffset };
+                    setTableRegion(newTableRegion);
+                    setInteraction({ type: 'draw', target: 'table', id: 'table', pageOffset, startX: x, startY: y, initialRect: newTableRegion });
+                }
+            };
+
+            const onPointerDownTarget = (e, id, pageOffset, targetType, isResize) => {
+                e.stopPropagation();
+                if (targetType === 'region') setSelectedRegionId(id);
+                const { x, y } = getRelativeCoords(e, pageOffset);
+                const initialRect = targetType === 'region' ? regions.find(r => r.id === id) : tableRegion;
+                setInteraction({ type: isResize ? 'resize' : 'move', target: targetType, id, pageOffset, startX: x, startY: y, initialRect: { ...initialRect } });
+            };
+
+            const onPointerMove = (e) => {
+                if (interaction.type === 'idle') return;
+                const { type, target, id, pageOffset, startX, startY, initialRect } = interaction;
+                const { x, y } = getRelativeCoords(e, pageOffset);
+                
+                const updateLogic = (r) => {
+                    let newR = { ...r };
+                    if (type === 'draw') {
+                        newR.x = Math.min(startX, x); newR.y = Math.min(startY, y);
+                        newR.w = Math.abs(x - startX); newR.h = Math.abs(y - startY);
+                    } else if (type === 'move') {
+                        newR.x = Math.max(0, Math.min(1 - newR.w, initialRect.x + (x - startX)));
+                        newR.y = Math.max(0, Math.min(1 - newR.h, initialRect.y + (y - startY)));
+                    } else if (type === 'resize') {
+                        newR.w = Math.max(0.01, Math.min(1 - newR.x, initialRect.w + (x - startX)));
+                        newR.h = Math.max(0.01, Math.min(1 - newR.y, initialRect.h + (y - startY)));
+                    }
+                    return newR;
+                };
+
+                if (target === 'region') setRegions(prev => prev.map(r => r.id === id ? updateLogic(r) : r));
+                else if (target === 'table') setTableRegion(updateLogic(tableRegion));
+            };
+
+            const onPointerUp = () => {
+                if (interaction.type === 'draw') {
+                    if (interaction.target === 'region') {
+                        const r = regions.find(r => r.id === interaction.id);
+                        if (r && (r.w < 0.02 || r.h < 0.02)) setRegions(prev => prev.filter(r => r.id !== interaction.id));
+                    } else if (interaction.target === 'table' && tableRegion) {
+                        if (tableRegion.w < 0.05 || tableRegion.h < 0.05) setTableRegion(null); // 小さすぎる選択は破棄
+                    }
+                }
+                setInteraction({ type: 'idle', target: null, id: null, pageOffset: 0 });
+            };
+
+            // --- Form Specific Logic ---
+            const moveRegion = (index, direction) => {
+                const arr = [...regions];
+                if (direction === -1 && index > 0) { [arr[index], arr[index-1]] = [arr[index-1], arr[index]]; }
+                else if (direction === 1 && index < arr.length - 1) { [arr[index], arr[index+1]] = [arr[index+1], arr[index]]; }
+                setRegions(arr);
+            };
+
+            // --- Table Specific Logic ---
+            const addTableColumn = () => setTableColumns([...tableColumns, { id: `col_${Date.now()}`, name: "新しい列", type: "text" }]);
+            const updateTableColumn = (id, field, val) => setTableColumns(cols => cols.map(c => c.id === id ? { ...c, [field]: val } : c));
+            const deleteTableColumn = (id) => setTableColumns(cols => cols.filter(c => c.id !== id));
+            const moveTableColumn = (index, direction) => {
+                const arr = [...tableColumns];
+                if (direction === -1 && index > 0) { [arr[index], arr[index-1]] = [arr[index-1], arr[index]]; }
+                else if (direction === 1 && index < arr.length - 1) { [arr[index], arr[index+1]] = [arr[index+1], arr[index]]; }
+                setTableColumns(arr);
+            };
+            const updateOcrTableResult = (setIdx, rowIndex, columnName, newValue) => {
+                const newResults = [...ocrResults];
+                if (newResults[setIdx] && newResults[setIdx].rows && newResults[setIdx].rows[rowIndex]) {
+                    newResults[setIdx].rows[rowIndex][columnName] = newValue;
+                    setOcrResults(newResults);
+                }
+            };
+
+            // --- Export CSV ---
+            const handleExportCSV = () => {
+                if (!ocrResults) return;
+                const bom = new Uint8Array([0xEF, 0xBB, 0xBF]);
+                let csvContent = "";
+
+                if (documentType === 'form') {
+                    const header = ["セットNo.", ...regions.map(r => `"${r.name.replace(/"/g, '""')}"`)].join(",");
+                    csvContent = header + "\n" + ocrResults.map(res => {
+                        return [res.setIndex, ...regions.map(r => `"${String(res.data[r.name]?.value || '').replace(/"/g, '""')}"`)].join(",");
+                    }).join("\n");
+                } else if (documentType === 'table') {
+                    const header = ["セットNo.", "行No.", ...tableColumns.map(c => `"${c.name.replace(/"/g, '""')}"`)].join(",");
+                    csvContent = header + "\n";
+                    ocrResults.forEach(res => {
+                        if (res.rows) {
+                            res.rows.forEach((row, rowIdx) => {
+                                const rowArr = [res.setIndex, rowIdx + 1];
+                                tableColumns.forEach(c => rowArr.push(`"${String(row[c.name] || '').replace(/"/g, '""')}"`));
+                                csvContent += rowArr.join(",") + "\n";
+                            });
+                        }
+                    });
+                }
+
+                const blob = new Blob([bom, csvContent], { type: "text/csv;charset=utf-8;" });
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(blob);
+                link.download = `ocr_data_${documentType}_${Date.now()}.csv`;
+                document.body.appendChild(link); link.click(); document.body.removeChild(link);
+            };
+
+            const totalSets = Math.ceil(numPages / pagesPerSet);
+
+            return (
+                <div className="flex flex-col h-screen bg-gray-50 text-gray-800 font-sans">
+                    {/* Header */}
+                    <header className="bg-white border-b px-6 py-4 flex items-center justify-between shadow-sm z-10">
+                        <div className="flex items-center gap-3">
+                            <div className="bg-blue-600 p-2 rounded-lg shadow-inner">
+                                <Icon name="scan-line" className="text-white w-6 h-6" />
+                            </div>
+                            <div>
+                                <h1 className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600 leading-tight">
+                                    NextGen AI-OCR
+                                </h1>
+                            </div>
+                        </div>
+                        <div className="flex items-center gap-4">
+                            {setImages.length > 0 && documentType === 'form' && (
+                                <div className="flex items-center bg-gray-50 rounded-lg p-1.5 border border-gray-200 shadow-sm">
+                                    <span className="text-xs font-bold text-gray-500 px-2">1セット</span>
+                                    <button type="button" onClick={handlePagesPerSetHelp} className="text-gray-400 hover:text-blue-600 transition" title="1セットの説明">
+                                        <Icon name="circle-help" className="w-4 h-4" />
+                                    </button>
+                                    <input type="number" min="1" max="10" value={pagesPerSet} onChange={(e) => setPagesPerSet(e.target.value)} className="w-12 h-7 pl-2 py-1 border-gray-300 rounded text-sm text-blue-600" disabled={ocrResults !== null} />
+                                    <span className="text-xs font-medium text-gray-500 px-2">P</span>
+                                </div>
+                            )}
+
+                            <div className={`flex items-center bg-blue-50 border border-blue-200 rounded-md p-1 shadow-sm ${setImages.length > 0 && documentType === 'form' ? 'border-l border-gray-200 pl-4' : ''}`}>
+                                <button 
+                                    onClick={() => handleDocumentTypeChange('form')} 
+                                    disabled={ocrResults !== null}
+                                    className={`px-3 py-1.5 text-xs font-bold rounded transition-colors ${documentType === 'form' ? 'bg-blue-600 text-white shadow' : 'text-blue-600 hover:bg-blue-100'}`}
+                                >
+                                    フォーム帳票
+                                </button>
+                                <button 
+                                    onClick={() => handleDocumentTypeChange('table')} 
+                                    disabled={ocrResults !== null}
+                                    className={`px-3 py-1.5 text-xs font-bold rounded transition-colors ${documentType === 'table' ? 'bg-blue-600 text-white shadow' : 'text-blue-600 hover:bg-blue-100'}`}
+                                >
+                                    表形式帳票
+                                </button>
+                            </div>
+
+                            <div className="flex items-center gap-2 border-l border-gray-200 pl-4">
+                                <button onClick={() => setShowLabels(!showLabels)} className={`flex items-center gap-1.5 px-2 py-1 rounded-md text-xs font-bold transition-all shadow-sm ${showLabels ? 'bg-gray-200 text-gray-700' : 'bg-gray-100 text-gray-400'}`}>
+                                    <Icon name={showLabels ? "eye" : "eye-off"} className="w-4 h-4" /> ラベル表示
+                                </button>
+                            </div>
+
+                            <div className="flex items-center gap-2 border-l border-gray-200 pl-4">
+                                <button onClick={() => setApiSettingsModalOpen(true)} className="flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-bold bg-white border border-gray-300 text-gray-700 hover:bg-gray-50 shadow-sm">
+                                    <Icon name="settings-2" className="w-4 h-4" /> 設定
+                                </button>
+                                <span className={`text-xs font-bold ${isApiKeySaved ? 'text-green-600' : 'text-gray-500'}`}>
+                                    {isApiKeySaved ? 'API登録済' : 'API未登録'}
+                                </span>
+                            </div>
+
+                            <label className="cursor-pointer bg-blue-600 text-white px-5 py-2.5 rounded-lg hover:bg-blue-700 flex items-center gap-2 transition text-sm font-bold shadow-md">
+                                <Icon name="upload" className="w-4 h-4" /> PDF読込
+                                <input type="file" accept="application/pdf" className="hidden" onChange={handleFileUpload} />
+                            </label>
+                        </div>
+                    </header>
+
+                    {/* Main Workspace */}
+                    <div className="flex flex-1 overflow-hidden" onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerLeave={onPointerUp}>
+                        
+                        {/* Left: Document Viewer */}
+                        <div className="flex-1 relative flex flex-col bg-gray-200">
+                            <div className="flex-1 overflow-auto p-8 flex flex-col items-center gap-8">
+                                {!setImages.length ? (
+                                    <div className="m-auto flex flex-col items-center text-gray-400"><Icon name="file-text" className="w-20 h-20 mb-6 opacity-30" /><p>PDFをアップロードしてください</p></div>
+                                ) : (
+                                    setImages.map((img, pageOffset) => (
+                                        <div key={`page_${pageOffset}`} className="relative">
+                                            <div className="absolute -left-12 top-0 bg-gray-800 text-white text-xs font-bold py-1 px-3 rounded-full shadow-md z-10">P.{pageOffset + 1}</div>
+                                            <div ref={el => containerRefs.current[pageOffset] = el} className="canvas-container bg-white" onPointerDown={(e) => onPointerDownContainer(e, pageOffset)}>
+                                                <img src={img} className="block max-w-[800px] w-full h-auto pointer-events-none" draggable="false" />
+                                                
+                                                {/* フォーム帳票の抽出領域 */}
+                                                {!ocrResults && documentType === 'form' && regions.filter(r => r.pageOffset === pageOffset).map(r => (
+                                                    <div key={r.id} className={`region-box ${selectedRegionId === r.id ? 'selected' : ''}`} style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` }} onPointerDown={(e) => onPointerDownTarget(e, r.id, pageOffset, 'region', false)}>
+                                                        {showLabels && <div className="region-label shadow-sm">{r.name}</div>}
+                                                        {selectedRegionId === r.id && <div className="resize-handle" onPointerDown={(e) => onPointerDownTarget(e, r.id, pageOffset, 'region', true)}></div>}
+                                                    </div>
+                                                ))}
+
+                                                {/* 表帳票の表領域 */}
+                                                {!ocrResults && documentType === 'table' && tableRegion && tableRegion.pageOffset === pageOffset && (
+                                                    <div className="table-region-box selected" style={{ left: `${tableRegion.x * 100}%`, top: `${tableRegion.y * 100}%`, width: `${tableRegion.w * 100}%`, height: `${tableRegion.h * 100}%` }} onPointerDown={(e) => onPointerDownTarget(e, 'table', pageOffset, 'table', false)}>
+                                                        {showLabels && <div className="region-label shadow-sm"><Icon name="table" className="w-3 h-3 inline mr-1" />表領域</div>}
+                                                        <div className="resize-handle" onPointerDown={(e) => onPointerDownTarget(e, 'table', pageOffset, 'table', true)}></div>
+                                                    </div>
+                                                )}
+
+                                                {/* フォーム帳票のOCR結果ハイライト */}
+                                                {ocrResults && documentType === 'form' && regions.filter(r => r.pageOffset === pageOffset).map(r => {
+                                                    const res = ocrResults.find(res => res.setIndex === currentSet);
+                                                    if (!res || !res.data[r.name]?.box) return null;
+                                                    const [ymin, xmin, ymax, xmax] = res.data[r.name].box;
+                                                    const isF = focusedRegionName === r.name;
+                                                    return (
+                                                        <div key={`res_${r.id}`} className={`absolute border-2 ${isF ? 'border-pink-500 bg-pink-500 bg-opacity-30 z-20 shadow-[0_0_15px_rgba(236,72,153,0.5)]' : 'border-green-500 bg-green-500 bg-opacity-10 z-10'} pointer-events-none transition-all`} style={{ left: `${(xmin / 1000) * 100}%`, top: `${(ymin / 1000) * 100}%`, width: `${((xmax - xmin) / 1000) * 100}%`, height: `${((ymax - ymin) / 1000) * 100}%` }}>
+                                                            {showLabels && <div className={`absolute -top-6 -left-[2px] ${isF ? 'bg-pink-500' : 'bg-green-500'} text-white px-2 py-0.5 text-[11px] font-medium rounded-sm`}>{r.name}</div>}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                            {isLoading && (
+                                <div className="absolute inset-0 bg-white bg-opacity-70 backdrop-blur-[2px] flex flex-col items-center justify-center z-40">
+                                    <Icon name="loader-2" className="w-12 h-12 text-blue-600 animate-spin mb-4" />
+                                    <div className="bg-white px-6 py-3 rounded-lg shadow-lg border border-gray-100 flex items-center gap-3">
+                                        <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div><p className="font-bold text-gray-800">{loadingText}</p>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Right: Sidebar Panel */}
+                        <div className="w-[500px] bg-white border-l flex flex-col shadow-xl z-10 transition-all">
+                            {!ocrResults ? (
+                                // --- STEP 1: 抽出設定 ---
+                                <>
+                                    <div className="p-5 border-b bg-gray-50 flex-shrink-0">
+                                        <div className="flex justify-between items-center mb-4">
+                                            <h2 className="text-sm font-bold text-gray-600 uppercase">
+                                                STEP 1: {documentType === 'form' ? '抽出領域の設定' : '表と列の設定'}
+                                            </h2>
+                                            <div className="flex gap-2">
+                                                <button onClick={() => templateInputRef.current?.click()} className="p-1.5 bg-white border rounded shadow-sm text-gray-500 hover:text-blue-600" title="テンプレート読込"><Icon name="folder-open" className="w-4 h-4" /></button>
+                                                <input type="file" accept=".json" ref={templateInputRef} onChange={handleLoadTemplate} className="hidden" />
+                                                <button onClick={handleSaveTemplateClick} className="p-1.5 bg-white border rounded shadow-sm text-gray-500 hover:text-green-600" title="テンプレート保存"><Icon name="save" className="w-4 h-4" /></button>
+                                            </div>
+                                        </div>
+
+                                        {documentType === 'form' ? (
+                                            <button onClick={handleAutoDetectFormRegions} disabled={!setImages.length || isLoading} className="w-full bg-indigo-600 text-white py-3 rounded hover:bg-indigo-700 disabled:bg-gray-300 flex justify-center gap-2 font-medium shadow-sm">
+                                                <Icon name="sparkles" className="w-5 h-5" /> AIで抽出領域を自動検出
+                                            </button>
+                                        ) : (
+                                            <button onClick={handleAutoDetectTableColumns} disabled={!tableRegion || isLoading} className="w-full bg-indigo-600 text-white py-3 rounded hover:bg-indigo-700 disabled:bg-gray-300 flex justify-center gap-2 font-medium shadow-sm">
+                                                <Icon name="sparkles" className="w-5 h-5" /> AIで列を自動検出
+                                            </button>
+                                        )}
+                                        <p className="text-[11px] text-gray-500 mt-2 text-center">
+                                            {documentType === 'form' ? '画像上でドラッグして抽出領域を作成するか、AIで自動検出してください。' : '画像上で表領域を指定してから、AIで列を自動検出してください。'}
+                                        </p>
+                                    </div>
+
+                                    <div className="flex-1 overflow-y-auto p-5 bg-white">
+                                        {documentType === 'form' ? (
+                                            // フォーム帳票リスト
+                                            <div className="space-y-3">
+                                                <h3 className="text-sm font-medium text-gray-700">設定済み項目 ({regions.length})</h3>
+                                                {regions.map((r, i) => (
+                                                    <div key={r.id} className={`flex items-start p-3 border rounded transition ${selectedRegionId === r.id ? 'border-blue-500 bg-blue-50' : 'border-gray-200'}`} onClick={() => setSelectedRegionId(r.id)}>
+                                                        <div className="flex flex-col mr-2 gap-1 mt-1">
+                                                            <button onClick={(e) => { e.stopPropagation(); moveRegion(i, -1); }} disabled={i===0} className="text-gray-400 hover:text-blue-500"><Icon name="chevron-up" className="w-4 h-4" /></button>
+                                                            <button onClick={(e) => { e.stopPropagation(); moveRegion(i, 1); }} disabled={i===regions.length-1} className="text-gray-400 hover:text-blue-500"><Icon name="chevron-down" className="w-4 h-4" /></button>
+                                                        </div>
+                                                        <div className="flex-1 gap-2">
+                                                            <div className="flex items-center gap-2 mb-2">
+                                                                <span className="text-[10px] bg-gray-200 px-1 rounded">P.{r.pageOffset + 1}</span>
+                                                                <input type="text" value={r.name} onChange={(e) => setRegions(regions.map(x => x.id === r.id ? {...x, name: e.target.value} : x))} className="w-full bg-transparent font-bold outline-none border-b focus:border-blue-500" placeholder="項目名" />
+                                                            </div>
+                                                            <select value={r.type || 'text'} onChange={(e) => setRegions(regions.map(x => x.id === r.id ? {...x, type: e.target.value} : x))} className="text-xs border rounded p-1 outline-none w-full bg-white">
+                                                                <option value="text">文字列</option>
+                                                                <option value="checkbox">チェックボックス</option>
+                                                            </select>
+                                                        </div>
+                                                        <button onClick={(e) => { e.stopPropagation(); setRegions(regions.filter(x => x.id !== r.id)); }} className="text-gray-400 hover:text-red-500 ml-2 mt-1"><Icon name="trash-2" className="w-4 h-4" /></button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        ) : (
+                                            // 表形式帳票リスト
+                                            <div className="space-y-4">
+                                                <div className={`p-3 rounded border ${tableRegion ? 'bg-green-50 border-green-200' : 'bg-red-50 border-red-200'}`}>
+                                                    <p className="text-sm font-bold flex items-center gap-2">
+                                                        <Icon name={tableRegion ? "check-circle" : "alert-circle"} className={`w-4 h-4 ${tableRegion ? 'text-green-600' : 'text-red-500'}`} />
+                                                        表領域: {tableRegion ? `設定済み (P.${tableRegion.pageOffset + 1})` : '未設定（画像上でドラッグしてください）'}
+                                                    </p>
+                                                </div>
+                                                <div className="flex justify-between items-center">
+                                                    <h3 className="text-sm font-bold text-gray-700">抽出する列</h3>
+                                                    <button onClick={addTableColumn} className="text-xs bg-blue-100 text-blue-700 px-2 py-1 rounded hover:bg-blue-200 font-bold flex items-center gap-1"><Icon name="plus" className="w-3 h-3" />列を追加</button>
+                                                </div>
+                                                <div className="space-y-2">
+                                                    {tableColumns.map((col, i) => (
+                                                        <div key={col.id} className="flex items-center p-2 border border-gray-200 rounded bg-white hover:border-gray-300">
+                                                            <div className="flex flex-col mr-2">
+                                                                <button onClick={() => moveTableColumn(i, -1)} disabled={i===0} className="text-gray-400 hover:text-blue-500"><Icon name="chevron-up" className="w-3 h-3" /></button>
+                                                                <button onClick={() => moveTableColumn(i, 1)} disabled={i===tableColumns.length-1} className="text-gray-400 hover:text-blue-500"><Icon name="chevron-down" className="w-3 h-3" /></button>
+                                                            </div>
+                                                            <div className="flex-1 flex gap-2">
+                                                                <input type="text" value={col.name} onChange={(e) => updateTableColumn(col.id, 'name', e.target.value)} className="w-1/2 text-sm font-bold border-b border-gray-200 focus:border-blue-500 outline-none p-1" placeholder="列名" />
+                                                                <select value={col.type || 'text'} onChange={(e) => updateTableColumn(col.id, 'type', e.target.value)} className="w-1/2 text-xs border rounded p-1 outline-none">
+                                                                    <option value="text">文字列</option><option value="number">数値</option><option value="checkbox">チェック</option>
+                                                                </select>
+                                                            </div>
+                                                            <button onClick={() => deleteTableColumn(col.id)} className="text-gray-400 hover:text-red-500 ml-2"><Icon name="x" className="w-4 h-4" /></button>
+                                                        </div>
+                                                    ))}
+                                                    {tableColumns.length === 0 && <p className="text-xs text-gray-400 text-center py-4">列がまだ設定されていません</p>}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="p-5 border-t bg-gray-50 flex-shrink-0">
+                                        <button onClick={handleRunOCR} disabled={!pdfDoc || isLoading} className="w-full bg-blue-600 text-white px-4 py-4 rounded-md hover:bg-blue-700 disabled:bg-gray-300 font-bold shadow-md text-lg flex items-center justify-center gap-2">
+                                            <Icon name="play-circle" className="w-6 h-6" /> OCRを実行
+                                        </button>
+                                    </div>
+                                </>
+                            ) : (
+                                // --- STEP 3: 結果確認 ---
+                                <>
+                                    <div className="p-4 border-b bg-blue-50 flex justify-between items-center flex-shrink-0">
+                                        <h2 className="text-sm font-bold text-blue-800 flex items-center gap-2"><Icon name="check-square" className="w-4 h-4" /> OCR結果</h2>
+                                        <button onClick={() => { setOcrResults(null); loadSetImages(pdfDoc, 1, pagesPerSet); }} className="text-xs text-blue-600 bg-white border border-blue-200 px-2 py-1 rounded shadow-sm flex items-center gap-1 hover:bg-blue-50"><Icon name="edit-3" className="w-3 h-3" /> 再編集</button>
+                                    </div>
+
+                                    <div className="bg-white border-b px-4 py-2 flex items-center justify-between shadow-sm flex-shrink-0">
+                                        <button disabled={currentSet === 1 || isLoading} onClick={() => loadSetImages(pdfDoc, currentSet - 1, pagesPerSet)} className="p-1 border rounded hover:bg-gray-50 disabled:opacity-30"><Icon name="chevron-left" className="w-5 h-5" /></button>
+                                        <span className="text-sm font-bold">セット {currentSet} / {totalSets}</span>
+                                        <button disabled={currentSet === totalSets || isLoading} onClick={() => loadSetImages(pdfDoc, currentSet + 1, pagesPerSet)} className="p-1 border rounded hover:bg-gray-50 disabled:opacity-30"><Icon name="chevron-right" className="w-5 h-5" /></button>
+                                    </div>
+
+                                    <div className="flex-1 overflow-y-auto bg-gray-50 p-2">
+                                        {documentType === 'form' ? (
+                                            // フォーム帳票結果リスト
+                                            <div className="space-y-3 p-3">
+                                                {regions.map(r => {
+                                                    const res = ocrResults.find(x => x.setIndex === currentSet);
+                                                    const val = res?.data[r.name]?.value || '';
+                                                    const isF = focusedRegionName === r.name;
+                                                    return (
+                                                        <div key={r.id} className={`bg-white p-2 rounded border shadow-sm ${isF ? 'border-pink-300 ring-1 ring-pink-200' : ''}`}>
+                                                            <label className="text-[11px] font-bold text-gray-500 mb-1 block">{r.name}</label>
+                                                            {val.includes('\n') || val.length > 40 ? (
+                                                                <textarea value={val} onChange={(e) => { const n = [...ocrResults]; if(n[currentSet-1]) n[currentSet-1].data[r.name].value = e.target.value; setOcrResults(n); }} onFocus={()=>setFocusedRegionName(r.name)} onBlur={()=>setFocusedRegionName(null)} className="w-full text-sm outline-none border-b border-transparent focus:border-pink-300 resize-y" rows="2" />
+                                                            ) : (
+                                                                <input type="text" value={val} onChange={(e) => { const n = [...ocrResults]; if(n[currentSet-1]) n[currentSet-1].data[r.name].value = e.target.value; setOcrResults(n); }} onFocus={()=>setFocusedRegionName(r.name)} onBlur={()=>setFocusedRegionName(null)} className="w-full text-sm font-medium outline-none border-b border-transparent focus:border-pink-300" />
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        ) : (
+                                            // 表形式帳票グリッド
+                                            <div className="bg-white border rounded shadow-sm overflow-x-auto m-2">
+                                                <table className="w-full text-left border-collapse data-table">
+                                                    <thead>
+                                                        <tr>
+                                                            <th className="w-8 text-center text-gray-400">#</th>
+                                                            {tableColumns.map(c => <th key={c.id}>{c.name}</th>)}
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody>
+                                                        {ocrResults.find(r => r.setIndex === currentSet)?.rows?.map((row, rowIdx) => (
+                                                            <tr key={`row_${rowIdx}`} className="hover:bg-blue-50 transition-colors">
+                                                                <td className="text-center text-[10px] text-gray-400 bg-gray-50">{rowIdx + 1}</td>
+                                                                {tableColumns.map(c => (
+                                                                    <td key={`cell_${rowIdx}_${c.id}`}>
+                                                                        {String(row[c.name] || '').includes('\n') ? (
+                                                                            <textarea 
+                                                                                value={row[c.name] || ''} 
+                                                                                onChange={(e) => updateOcrTableResult(currentSet - 1, rowIdx, c.name, e.target.value)}
+                                                                                rows={Math.max(2, String(row[c.name]||'').split('\n').length)}
+                                                                            />
+                                                                        ) : (
+                                                                            <input 
+                                                                                type="text" 
+                                                                                value={row[c.name] || ''} 
+                                                                                onChange={(e) => updateOcrTableResult(currentSet - 1, rowIdx, c.name, e.target.value)}
+                                                                            />
+                                                                        )}
+                                                                    </td>
+                                                                ))}
+                                                            </tr>
+                                                        )) || <tr><td colSpan={tableColumns.length+1} className="p-4 text-center text-gray-400">データがありません</td></tr>}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="p-5 border-t bg-white flex-shrink-0">
+                                        <button onClick={handleExportCSV} className="w-full bg-green-600 text-white px-4 py-3 rounded hover:bg-green-700 font-bold shadow-md flex items-center justify-center gap-2 text-base">
+                                            <Icon name="download" className="w-5 h-5" /> CSVを出力
+                                        </button>
+                                    </div>
+                                </>
+                            )}
+
+                            {/* Console Region */}
+                            <div className="h-48 bg-gray-900 border-t border-gray-700 flex flex-col flex-shrink-0">
+                                <div className="px-3 py-1.5 bg-gray-800 border-b border-gray-700 flex justify-between items-center">
+                                        <span className="text-[10px] font-bold text-green-400 flex items-center gap-1"><Icon name="terminal" className="w-3 h-3" /> システムログ</span>
+                                    <button onClick={() => setLogs([])} className="text-[10px] text-gray-500 hover:text-white">クリア</button>
+                                </div>
+                                <div className="flex-1 overflow-y-auto p-2 font-mono text-[10px] flex flex-col gap-1" ref={(el) => { if(el) el.scrollTop = el.scrollHeight; }}>
+                                    {logs.map((log, idx) => (
+                                        <div key={idx} className={`${log.type === 'error' ? 'text-red-400' : log.type === 'warning' ? 'text-yellow-400' : log.type === 'success' ? 'text-green-400' : 'text-gray-300'} break-all`}>
+                                            <span className="text-gray-600 mr-2">[{log.time}]</span>{log.msg}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <Modal isOpen={modal.isOpen} title={modal.title} message={modal.message} onClose={() => setModal({ ...modal, isOpen: false })} />
+                    
+                    {/* Template Save Modal */}
+                    {saveModalOpen && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl">
+                                <h3 className="text-lg font-bold mb-4 text-gray-800">テンプレートを保存</h3>
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-700 mb-1">テンプレート名</label>
+                                    <input 
+                                        type="text" 
+                                        value={templateNameInput} 
+                                        onChange={(e) => setTemplateNameInput(e.target.value)}
+                                        className="w-full border border-gray-300 rounded px-3 py-2 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                        placeholder="例: invoice_form"
+                                        autoFocus
+                                    />
+                                    <p className="text-xs text-gray-500 mt-1">JSONファイルとして保存されます。</p>
+                                </div>
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={() => setSaveModalOpen(false)} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded transition font-medium">キャンセル</button>
+                                    <button onClick={executeSaveTemplate} className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 transition font-bold shadow-sm">保存</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {apiSettingsModalOpen && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+                            <div className="bg-white rounded-lg p-6 max-w-md w-full shadow-xl">
+                                <div className="flex items-center justify-between mb-4">
+                                    <h3 className="text-lg font-bold text-gray-800">API設定</h3>
+                                    <span className={`text-sm font-bold ${isApiKeySaved ? 'text-green-600' : 'text-gray-500'}`}>
+                                        {isApiKeySaved ? '登録済み' : '未登録'}
+                                    </span>
+                                </div>
+                                <div className="mb-4">
+                                    <label className="block text-sm font-medium text-gray-700 mb-2">Gemini APIキー</label>
+                                    <input
+                                        type="password"
+                                        value={geminiApiKey}
+                                        onChange={(e) => {
+                                            setGeminiApiKey(e.target.value);
+                                            setIsApiKeySaved(window.localStorage.getItem(GEMINI_API_KEY_STORAGE_KEY) === e.target.value.trim() && !!e.target.value.trim());
+                                        }}
+                                        className="w-full border border-gray-300 rounded px-3 py-2 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                                        placeholder="Gemini APIキーを入力"
+                                        autoComplete="off"
+                                        spellCheck={false}
+                                    />
+                                    <p className="text-xs text-gray-500 mt-2">APIキーはブラウザのローカルストレージに保存されます。</p>
+                                </div>
+                                <div className="flex justify-end gap-2">
+                                    <button onClick={handleClearApiKey} className="px-4 py-2 text-gray-700 border border-gray-300 rounded hover:bg-gray-50 transition font-medium">クリア</button>
+                                    <button onClick={handleSaveApiKey} className="bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 transition font-bold shadow-sm">保存</button>
+                                    <button onClick={() => setApiSettingsModalOpen(false)} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded transition font-medium">閉じる</button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
+
+
+
